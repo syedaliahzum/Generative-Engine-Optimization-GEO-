@@ -1,0 +1,5 @@
+# Constraints to avoid dependency resolution hell
+grpcio==1.75.1
+grpcio-status==1.75.1
+googleapis-common-protos==1.71.0
+protobuf==4.25.8

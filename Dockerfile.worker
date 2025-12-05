@@ -1,0 +1,65 @@
+# Worker-specific Dockerfile with full Playwright support
+FROM python:3.11-slim
+
+# Set working directory
+WORKDIR /app
+
+# Install system dependencies including Playwright browser dependencies
+RUN apt-get update && apt-get install -y \
+    gcc \
+    g++ \
+    libpq-dev \
+    curl \
+    wget \
+    # Playwright Chromium dependencies
+    libnss3 \
+    libnspr4 \
+    libatk1.0-0 \
+    libatk-bridge2.0-0 \
+    libcups2 \
+    libdrm2 \
+    libdbus-1-3 \
+    libatspi2.0-0 \
+    libx11-6 \
+    libxcomposite1 \
+    libxdamage1 \
+    libxext6 \
+    libxfixes3 \
+    libxrandr2 \
+    libgbm1 \
+    libxcb1 \
+    libxkbcommon0 \
+    libpango-1.0-0 \
+    libcairo2 \
+    libasound2 \
+    fonts-liberation \
+    && rm -rf /var/lib/apt/lists/*
+
+# Copy requirements and constraints
+COPY requirements.txt .
+COPY constraints.txt .
+
+# Install Python dependencies (using full requirements)
+RUN pip install --no-cache-dir --upgrade pip setuptools wheel && \
+    pip install --no-cache-dir -r requirements.txt
+
+# Install Playwright browsers
+RUN playwright install chromium webkit
+
+# Copy application code
+COPY api/ ./api/
+COPY workers/ ./workers/
+COPY shared/ ./shared/
+COPY alembic/ ./alembic/
+COPY alembic.ini ./alembic.ini
+COPY .env.example .env.example
+
+# Create non-root user
+RUN useradd -m -u 1000 appuser && \
+    chown -R appuser:appuser /app
+
+# Switch to non-root user
+USER appuser
+
+# Set the command - listen to all configured queues
+CMD ["celery", "-A", "workers.celery_app", "worker", "-l", "info", "--concurrency=2", "-Q", "default,tracking,scraping,optimization,ai,reporting,scheduled"]

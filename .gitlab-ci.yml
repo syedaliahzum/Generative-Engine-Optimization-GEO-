@@ -1,0 +1,276 @@
+# MetricAI GitLab CI/CD Pipeline
+
+image: python:3.11-slim
+
+variables:
+  PIP_CACHE_DIR: "$CI_PROJECT_DIR/.cache/pip"
+  DOCKER_DRIVER: overlay2
+  DOCKER_TLS_CERTDIR: "/certs"
+  KUBE_NAMESPACE: metricai
+  APP_VERSION: $CI_COMMIT_SHORT_SHA
+
+stages:
+  - lint
+  - test
+  - security
+  - build
+  - deploy
+
+cache:
+  paths:
+    - .cache/pip
+    - venv/
+
+before_script:
+  - python -V
+  - pip install virtualenv
+  - virtualenv venv
+  - source venv/bin/activate
+
+# Lint Stage
+lint:black:
+  stage: lint
+  script:
+    - pip install black
+    - black --check api workers tests
+  allow_failure: false
+
+lint:isort:
+  stage: lint
+  script:
+    - pip install isort
+    - isort --check-only api workers tests
+  allow_failure: false
+
+lint:flake8:
+  stage: lint
+  script:
+    - pip install flake8
+    - flake8 api workers tests --max-line-length=100 --ignore=E203,W503
+  allow_failure: false
+
+lint:mypy:
+  stage: lint
+  script:
+    - pip install mypy
+    - mypy api workers --ignore-missing-imports
+  allow_failure: true
+
+# Test Stage
+test:unit:
+  stage: test
+  services:
+    - redis:7-alpine
+  variables:
+    REDIS_URL: "redis://redis:6379/0"
+    TESTING: "true"
+  before_script:
+    - apt-get update && apt-get install -y libpq-dev gcc
+    - pip install -r requirements.txt
+    - pip install -r requirements-test.txt
+  script:
+    - pytest tests/unit/ -v
+      --cov=api
+      --cov=workers
+      --cov-report=xml
+      --cov-report=term-missing
+      --junitxml=junit/test-results-unit.xml
+  coverage: '/(?i)total.*? (100(?:\.0+)?\%|[1-9]?\d(?:\.\d+)?\%)$/'
+  artifacts:
+    reports:
+      junit: junit/test-results-unit.xml
+      coverage_report:
+        coverage_format: cobertura
+        path: coverage.xml
+    paths:
+      - coverage.xml
+    expire_in: 30 days
+
+test:integration:
+  stage: test
+  services:
+    - redis:7-alpine
+    - postgres:15-alpine
+  variables:
+    REDIS_URL: "redis://redis:6379/0"
+    DATABASE_URL: "postgresql://postgres:postgres@postgres:5432/test_db"
+    POSTGRES_DB: test_db
+    POSTGRES_USER: postgres
+    POSTGRES_PASSWORD: postgres
+    TESTING: "true"
+  before_script:
+    - apt-get update && apt-get install -y libpq-dev gcc postgresql-client
+    - pip install -r requirements.txt
+    - pip install -r requirements-test.txt
+  script:
+    - pytest tests/integration/ -v
+      --cov=api
+      --cov-append
+      --cov-report=xml
+      --cov-report=term-missing
+      --junitxml=junit/test-results-integration.xml
+  artifacts:
+    reports:
+      junit: junit/test-results-integration.xml
+    expire_in: 30 days
+
+# Security Stage
+security:trivy:
+  stage: security
+  image: aquasec/trivy:latest
+  script:
+    - trivy fs --exit-code 0 --no-progress --format json --output trivy-report.json .
+  artifacts:
+    reports:
+      container_scanning: trivy-report.json
+    expire_in: 30 days
+  allow_failure: true
+
+security:bandit:
+  stage: security
+  script:
+    - pip install bandit
+    - bandit -r api workers -f json -o bandit-report.json
+  artifacts:
+    paths:
+      - bandit-report.json
+    expire_in: 30 days
+  allow_failure: true
+
+security:safety:
+  stage: security
+  script:
+    - pip install safety
+    - safety check --json > safety-report.json || true
+  artifacts:
+    paths:
+      - safety-report.json
+    expire_in: 30 days
+  allow_failure: true
+
+# Build Stage
+build:api:
+  stage: build
+  image: docker:24-dind
+  services:
+    - docker:24-dind
+  before_script:
+    - docker login -u $CI_REGISTRY_USER -p $CI_REGISTRY_PASSWORD $CI_REGISTRY
+  script:
+    - docker build --target api -t $CI_REGISTRY_IMAGE/api:$CI_COMMIT_SHORT_SHA -t $CI_REGISTRY_IMAGE/api:latest .
+    - docker push $CI_REGISTRY_IMAGE/api:$CI_COMMIT_SHORT_SHA
+    - docker push $CI_REGISTRY_IMAGE/api:latest
+  only:
+    - main
+    - develop
+    - tags
+
+build:worker:
+  stage: build
+  image: docker:24-dind
+  services:
+    - docker:24-dind
+  before_script:
+    - docker login -u $CI_REGISTRY_USER -p $CI_REGISTRY_PASSWORD $CI_REGISTRY
+  script:
+    - docker build --target worker -t $CI_REGISTRY_IMAGE/worker:$CI_COMMIT_SHORT_SHA -t $CI_REGISTRY_IMAGE/worker:latest .
+    - docker push $CI_REGISTRY_IMAGE/worker:$CI_COMMIT_SHORT_SHA
+    - docker push $CI_REGISTRY_IMAGE/worker:latest
+  only:
+    - main
+    - develop
+    - tags
+
+build:beat:
+  stage: build
+  image: docker:24-dind
+  services:
+    - docker:24-dind
+  before_script:
+    - docker login -u $CI_REGISTRY_USER -p $CI_REGISTRY_PASSWORD $CI_REGISTRY
+  script:
+    - docker build --target beat -t $CI_REGISTRY_IMAGE/beat:$CI_COMMIT_SHORT_SHA -t $CI_REGISTRY_IMAGE/beat:latest .
+    - docker push $CI_REGISTRY_IMAGE/beat:$CI_COMMIT_SHORT_SHA
+    - docker push $CI_REGISTRY_IMAGE/beat:latest
+  only:
+    - main
+    - develop
+    - tags
+
+# Deploy Stage
+deploy:staging:
+  stage: deploy
+  image: bitnami/kubectl:latest
+  environment:
+    name: staging
+    url: https://staging-api.metricai.com
+  before_script:
+    - kubectl config use-context metricai-staging
+  script:
+    - kubectl set image deployment/api api=$CI_REGISTRY_IMAGE/api:$CI_COMMIT_SHORT_SHA -n $KUBE_NAMESPACE-staging
+    - kubectl set image deployment/worker-tracking worker=$CI_REGISTRY_IMAGE/worker:$CI_COMMIT_SHORT_SHA -n $KUBE_NAMESPACE-staging
+    - kubectl set image deployment/worker-default worker=$CI_REGISTRY_IMAGE/worker:$CI_COMMIT_SHORT_SHA -n $KUBE_NAMESPACE-staging
+    - kubectl set image deployment/beat beat=$CI_REGISTRY_IMAGE/beat:$CI_COMMIT_SHORT_SHA -n $KUBE_NAMESPACE-staging
+    - kubectl rollout status deployment/api -n $KUBE_NAMESPACE-staging --timeout=5m
+    - kubectl rollout status deployment/worker-tracking -n $KUBE_NAMESPACE-staging --timeout=5m
+  only:
+    - develop
+  when: manual
+
+deploy:production:
+  stage: deploy
+  image: bitnami/kubectl:latest
+  environment:
+    name: production
+    url: https://api.metricai.com
+  before_script:
+    - kubectl config use-context metricai-production
+  script:
+    # Create backup
+    - kubectl exec statefulset/postgres -n $KUBE_NAMESPACE -- pg_dump -U metricai metricai > backup-$(date +%Y%m%d-%H%M%S).sql
+
+    # Deploy
+    - kubectl set image deployment/api api=$CI_REGISTRY_IMAGE/api:$CI_COMMIT_SHORT_SHA -n $KUBE_NAMESPACE
+    - kubectl set image deployment/worker-tracking worker=$CI_REGISTRY_IMAGE/worker:$CI_COMMIT_SHORT_SHA -n $KUBE_NAMESPACE
+    - kubectl set image deployment/worker-optimization worker=$CI_REGISTRY_IMAGE/worker:$CI_COMMIT_SHORT_SHA -n $KUBE_NAMESPACE
+    - kubectl set image deployment/worker-scraping worker=$CI_REGISTRY_IMAGE/worker:$CI_COMMIT_SHORT_SHA -n $KUBE_NAMESPACE
+    - kubectl set image deployment/worker-default worker=$CI_REGISTRY_IMAGE/worker:$CI_COMMIT_SHORT_SHA -n $KUBE_NAMESPACE
+    - kubectl set image deployment/beat beat=$CI_REGISTRY_IMAGE/beat:$CI_COMMIT_SHORT_SHA -n $KUBE_NAMESPACE
+
+    # Wait for rollout
+    - kubectl rollout status deployment/api -n $KUBE_NAMESPACE --timeout=10m
+    - kubectl rollout status deployment/worker-tracking -n $KUBE_NAMESPACE --timeout=5m
+    - kubectl rollout status deployment/worker-default -n $KUBE_NAMESPACE --timeout=5m
+
+    # Smoke test
+    - curl -f https://api.metricai.com/health || exit 1
+  only:
+    - main
+    - tags
+  when: manual
+  retry:
+    max: 2
+    when:
+      - runner_system_failure
+      - stuck_or_timeout_failure
+
+# Rollback job
+rollback:production:
+  stage: deploy
+  image: bitnami/kubectl:latest
+  environment:
+    name: production
+    url: https://api.metricai.com
+  before_script:
+    - kubectl config use-context metricai-production
+  script:
+    - kubectl rollout undo deployment/api -n $KUBE_NAMESPACE
+    - kubectl rollout undo deployment/worker-tracking -n $KUBE_NAMESPACE
+    - kubectl rollout undo deployment/worker-optimization -n $KUBE_NAMESPACE
+    - kubectl rollout undo deployment/worker-scraping -n $KUBE_NAMESPACE
+    - kubectl rollout undo deployment/worker-default -n $KUBE_NAMESPACE
+    - kubectl rollout undo deployment/beat -n $KUBE_NAMESPACE
+  only:
+    - main
+    - tags
+  when: manual
